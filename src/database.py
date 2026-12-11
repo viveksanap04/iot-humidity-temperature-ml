@@ -19,6 +19,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 _CSV_LOCK = threading.RLock()
+_MAX_ROLLING_ROWS = 100_000
 
 
 @dataclass(frozen=True)
@@ -66,7 +67,12 @@ def _setting(name: str, default: str = "") -> str:
 
 
 def get_config() -> Config:
-    timeout = float(_setting("DATABASE_TIMEOUT_SECONDS", "8"))
+    try:
+        timeout = float(_setting("DATABASE_TIMEOUT_SECONDS", "8"))
+    except (TypeError, ValueError, OverflowError):
+        timeout = 8.0
+    if not math.isfinite(timeout):
+        timeout = 8.0
     return Config(
         firebase_database_url=_setting("FIREBASE_DATABASE_URL").rstrip("/"),
         firebase_service_account_path=_setting("FIREBASE_SERVICE_ACCOUNT_PATH"),
@@ -466,6 +472,7 @@ def append_rolling_csv(
             existing = normalize_telemetry(pd.read_csv(path))
         combined = pd.concat([existing, incoming], ignore_index=True)
         combined = normalize_telemetry(combined)
+        combined = combined.tail(_MAX_ROLLING_ROWS)
         temporary = path.with_suffix(path.suffix + ".tmp")
         combined.to_csv(temporary, index=False)
         temporary.replace(path)
@@ -525,7 +532,7 @@ def upsert_telemetry_supabase(
     if client is None or normalized.empty:
         return 0
     rows: list[dict[str, Any]] = []
-    for record in normalized.tail(500).to_dict(orient="records"):
+    for record in normalized.to_dict(orient="records"):
         timestamp = record["timestamp"]
         if hasattr(timestamp, "isoformat"):
             timestamp_text = timestamp.isoformat()
@@ -545,10 +552,14 @@ def upsert_telemetry_supabase(
             }
         )
     try:
-        client.table("telemetry_readings").upsert(
-            rows, on_conflict="timestamp"
-        ).execute()
-        return len(rows)
+        uploaded = 0
+        for start in range(0, len(rows), 500):
+            batch = rows[start : start + 500]
+            client.table("telemetry_readings").upsert(
+                batch, on_conflict="timestamp"
+            ).execute()
+            uploaded += len(batch)
+        return uploaded
     except Exception as exc:
         raise RuntimeError(f"Supabase telemetry sync failed: {exc}") from exc
 
@@ -564,17 +575,22 @@ def upsert_forecast_supabase(
     if client is None:
         return None
     try:
-        result = client.table("forecast_runs").insert(forecast_run).execute()
+        point_rows = list(points)
+        result = client.rpc(
+            "insert_forecast_run",
+            {
+                "p_forecast_run": forecast_run,
+                "p_points": point_rows,
+            },
+        ).execute()
         if not result.data:
             raise RuntimeError("Supabase returned no forecast run identifier.")
-        run_id = result.data[0]["id"]
-        point_rows = [
-            {**point, "run_id": run_id}
-            for point in points
-        ]
-        if point_rows:
-            client.table("forecast_points").insert(point_rows).execute()
-        return str(run_id)
+        run_id = result.data
+        if isinstance(run_id, list):
+            run_id = run_id[0]
+        if isinstance(run_id, dict):
+            run_id = run_id.get("insert_forecast_run")
+        return str(run_id) if run_id is not None else None
     except Exception as exc:
         raise RuntimeError(f"Supabase forecast sync failed: {exc}") from exc
 
@@ -590,39 +606,53 @@ def sync_sources(
     source = "firebase"
 
     if live_payload is None and history_payload is None:
-        try:
-            live_payload = fetch_firebase_node(active_config, active_config.live_path)
-            history_payload = fetch_firebase_node(
-                active_config, active_config.history_path
-            )
-        except (requests.RequestException, ValueError, KeyError) as exc:
-            warnings.append(f"Firebase unavailable: {exc}")
-            source = "demo"
+        if not has_firebase_config(active_config):
+            warnings.append("Firebase is not configured.")
+            source = "demo" if active_config.demo_mode else "offline"
             live_payload = None
             history_payload = None
+        else:
+            try:
+                live_payload = fetch_firebase_node(active_config, active_config.live_path)
+                history_payload = fetch_firebase_node(
+                    active_config, active_config.history_path
+                )
+            except (requests.RequestException, ValueError, KeyError) as exc:
+                warnings.append(f"Firebase unavailable: {exc}")
+                source = "demo" if active_config.demo_mode else "offline"
+                live_payload = None
+                history_payload = None
 
-    live = parse_live_sensor(live_payload)
-    history = parse_history(history_payload)
+    if live_payload is None and history_payload is None:
+        if source == "offline":
+            live = parse_live_sensor(None)
+            history = parse_history(None)
+        else:
+            live = parse_live_sensor(None)
+            history = parse_history(None)
+    else:
+        live = parse_live_sensor(live_payload)
+        history = parse_history(history_payload)
 
-    if source == "firebase" and live_payload is not None:
-        pass
-    elif source == "firebase":
-        source = "demo"
+    if source == "offline":
+        demo = generate_demo_telemetry(hours=24) if active_config.demo_mode else pd.DataFrame(
+            columns=["timestamp", "device", "status", "temperature", "humidity"]
+        )
+        if not demo.empty:
+            history = pd.concat([history, demo], ignore_index=True)
+            history = normalize_telemetry(history)
+            live = demo.iloc[-1].to_dict()
+            live["timestamp"] = pd.Timestamp(live["timestamp"]).tz_convert("UTC").isoformat()
+
+    elif source == "firebase" and live_payload is None and history_payload is None:
+        source = "demo" if active_config.demo_mode else "offline"
 
     if source == "demo":
         demo = generate_demo_telemetry(hours=24)
         history = pd.concat([history, demo], ignore_index=True)
         history = normalize_telemetry(history)
-        live = (
-            demo.iloc[-1].to_dict()
-            if not demo.empty
-            else parse_live_sensor(None)
-        )
-        live["timestamp"] = (
-            pd.Timestamp(live["timestamp"]).tz_convert("UTC").isoformat()
-            if "timestamp" in live and pd.notna(live["timestamp"])
-            else pd.Timestamp.now(tz="UTC").isoformat()
-        )
+        live = demo.iloc[-1].to_dict()
+        live["timestamp"] = pd.Timestamp(live["timestamp"]).tz_convert("UTC").isoformat()
 
     existing = read_rolling_csv(config=active_config)
     combined = pd.concat([existing, history], ignore_index=True)

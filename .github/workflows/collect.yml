@@ -24,6 +24,14 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Run collection
-        run: python collect.py
+        run: python collect.py --verify
         env:
-          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          FIREBASE_DATABASE_URL: ${{ secrets.FIREBASE_DATABASE_URL }}
+          FIREBASE_DATABASE_ID_TOKEN: ${{ secrets.FIREBASE_DATABASE_ID_TOKEN }}
+          FIREBASE_SERVICE_ACCOUNT_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JSON }}
+          FIREBASE_LIVE_PATH: 01_live_sensor
+          FIREBASE_HISTORY_PATH: 02_history
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          ROLLING_DATA_PATH: data/rolling_telemetry.csv
+          DEMO_MODE: "false"

@@ -69,3 +69,106 @@ create index if not exists forecast_points_run_idx
     on public.forecast_points (run_id);
 create index if not exists alert_logs_created_at_idx
     on public.alert_logs (created_at desc);
+
+alter table public.telemetry_readings enable row level security;
+alter table public.forecast_runs enable row level security;
+alter table public.forecast_points enable row level security;
+alter table public.accuracy_benchmarks enable row level security;
+alter table public.alert_logs enable row level security;
+
+create policy "Public can read telemetry"
+    on public.telemetry_readings for select
+    to anon, authenticated
+    using (true);
+
+create policy "Public can read forecasts"
+    on public.forecast_runs for select
+    to anon, authenticated
+    using (true);
+
+create policy "Public can read forecast points"
+    on public.forecast_points for select
+    to anon, authenticated
+    using (true);
+
+create policy "Server can insert telemetry"
+    on public.telemetry_readings for insert
+    to service_role
+    with check (true);
+
+create policy "Server can update telemetry"
+    on public.telemetry_readings for update
+    to service_role
+    using (true)
+    with check (true);
+
+create policy "Server can insert forecast runs"
+    on public.forecast_runs for insert
+    to service_role
+    with check (true);
+
+create policy "Server can insert forecast points"
+    on public.forecast_points for insert
+    to service_role
+    with check (true);
+
+create or replace function public.insert_forecast_run(
+    p_forecast_run jsonb,
+    p_points jsonb default '[]'::jsonb
+) returns uuid
+language plpgsql
+security invoker
+as $$
+declare
+    v_run_id uuid;
+begin
+    insert into public.forecast_runs (
+        model_name,
+        window_name,
+        horizon_hours,
+        interval_seconds,
+        history_points,
+        rmse_temperature,
+        mae_temperature,
+        rmse_humidity,
+        mae_humidity,
+        advisory
+    )
+    values (
+        p_forecast_run->>'model_name',
+        p_forecast_run->>'window_name',
+        (p_forecast_run->>'horizon_hours')::integer,
+        (p_forecast_run->>'interval_seconds')::integer,
+        (p_forecast_run->>'history_points')::integer,
+        (p_forecast_run->>'rmse_temperature')::double precision,
+        (p_forecast_run->>'mae_temperature')::double precision,
+        (p_forecast_run->>'rmse_humidity')::double precision,
+        (p_forecast_run->>'mae_humidity')::double precision,
+        p_forecast_run->>'advisory'
+    )
+    returning id into v_run_id;
+
+    insert into public.forecast_points (
+        run_id,
+        target_timestamp,
+        target_name,
+        predicted_value,
+        lower_bound,
+        upper_bound
+    )
+    select
+        v_run_id,
+        (point->>'target_timestamp')::timestamptz,
+        point->>'target_name',
+        (point->>'predicted_value')::double precision,
+        (point->>'lower_bound')::double precision,
+        (point->>'upper_bound')::double precision
+    from jsonb_array_elements(coalesce(p_points, '[]'::jsonb)) as point;
+
+    return v_run_id;
+end;
+$$;
+
+revoke all on function public.insert_forecast_run(jsonb, jsonb) from public;
+revoke all on function public.insert_forecast_run(jsonb, jsonb) from anon;
+grant execute on function public.insert_forecast_run(jsonb, jsonb) to service_role;

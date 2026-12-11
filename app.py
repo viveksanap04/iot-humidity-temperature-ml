@@ -34,6 +34,11 @@ st.set_page_config(
 )
 
 
+@st.cache_data(
+    ttl="5m",
+    max_entries=10,
+    show_spinner="Loading rolling telemetry...",
+)
 def _load_initial_data() -> pd.DataFrame:
     rolling = read_rolling_csv()
     if not rolling.empty:
@@ -214,9 +219,23 @@ def _persist_forecast(result: Any, advisory: str) -> None:
     config = get_config()
     if not config.supabase_url or not config.supabase_key:
         return
+    latest_timestamp = pd.Timestamp.now(tz="UTC").floor("5min").isoformat()
+    model_names = ",".join(
+        model.name
+        for model in result.models.values()
+        if model.available
+    )
+    persistence_key = (
+        f"{latest_timestamp}|{result.window}|{result.horizon_hours}|{model_names}"
+    )
+    persisted_keys = st.session_state.setdefault("persisted_forecasts", set())
+    if persistence_key in persisted_keys:
+        return
     target_time = pd.Timestamp.now(tz="UTC") + pd.Timedelta(
         hours=result.horizon_hours
     )
+    persisted = False
+    warnings = st.session_state.setdefault("data_warnings", [])
     for model_key, model in result.models.items():
         if not model.available:
             continue
@@ -245,8 +264,11 @@ def _persist_forecast(result: Any, advisory: str) -> None:
             )
         try:
             upsert_forecast_supabase(run, points)
+            persisted = True
         except RuntimeError as exc:
-            st.session_state.setdefault("data_warnings", []).append(str(exc))
+            warnings.append(str(exc))
+    if persisted:
+        persisted_keys.add(persistence_key)
 
 
 if "initialized" not in st.session_state:
@@ -273,7 +295,7 @@ with st.sidebar:
         "Temperature warning (°C)", 20.0, 45.0, 32.0, 0.5
     )
     auto_refresh = st.toggle("Auto-refresh every 30 seconds", value=False)
-    sync_now = st.button("Sync live data", type="primary", use_container_width=True)
+    sync_now = st.button("Sync live data", type="primary", width="stretch")
     st.divider()
     uploaded = st.file_uploader(
         "Bootstrap CSV / JSON",
@@ -313,7 +335,7 @@ if auto_refresh:
                 sync_result = sync_sources()
                 st.session_state.rolling = read_rolling_csv()
                 st.session_state.sync_warnings = list(sync_result.warnings)
-            except Exception as exc:
+            except (RuntimeError, ValueError, OSError, pd.errors.ParserError) as exc:
                 st.session_state.sync_warnings = [f"Sync failed: {exc}"]
     except ImportError:
         st.sidebar.warning(
@@ -322,28 +344,33 @@ if auto_refresh:
 
 if sync_now:
     try:
-        sync_result = sync_sources()
-        st.session_state.rolling = read_rolling_csv()
-        st.session_state.sync_warnings = list(sync_result.warnings)
+        with st.spinner("Syncing live telemetry..."):
+            sync_result = sync_sources()
+            st.session_state.rolling = read_rolling_csv()
+            st.session_state.sync_warnings = list(sync_result.warnings)
         st.toast(
             f"{sync_result.source.title()} sync: "
             f"{sync_result.new_history_rows} new rows"
         )
-    except Exception as exc:
+    except (RuntimeError, ValueError, OSError, pd.errors.ParserError) as exc:
         st.session_state.sync_warnings = [f"Sync failed: {exc}"]
 
 if st.session_state.sync_warnings:
     for warning in st.session_state.sync_warnings:
         st.warning(warning)
+if st.session_state.get("data_warnings"):
+    for warning in st.session_state["data_warnings"]:
+        st.warning(warning)
 
 rolling = st.session_state.rolling
 if rolling.empty:
     try:
-        sync_result = sync_sources()
-        st.session_state.rolling = read_rolling_csv()
-        rolling = st.session_state.rolling
-        st.session_state.sync_warnings = list(sync_result.warnings)
-    except Exception as exc:
+        with st.spinner("Loading available telemetry..."):
+            sync_result = sync_sources()
+            st.session_state.rolling = read_rolling_csv()
+            rolling = st.session_state.rolling
+            st.session_state.sync_warnings = list(sync_result.warnings)
+    except (RuntimeError, ValueError, OSError, pd.errors.ParserError) as exc:
         st.session_state.sync_warnings = [f"Sync failed: {exc}"]
 
 st.title("ESP32 Weather Intelligence")
@@ -389,7 +416,7 @@ with kpi_columns[4]:
     st.metric("Device", "Online" if online else "Offline", latest_seen)
 
 st.subheader("Telemetry trends")
-st.plotly_chart(_trend_chart(window_frame), use_container_width=True)
+st.plotly_chart(_trend_chart(window_frame), width="stretch")
 
 st.download_button(
     "Download rolling CSV",
@@ -412,14 +439,34 @@ with st.expander("Sanitization report", expanded=False):
     )
 
 st.subheader("Forecast comparison")
-try:
-    forecast = forecast_telemetry(
-        rolling,
-        horizon_hours=horizon,
-        window=window_label,
-        recurrent_type=recurrent,
+@st.cache_data(
+    ttl="5m",
+    max_entries=20,
+    show_spinner="Training forecast models...",
+)
+def _forecast_cached(
+    frame: pd.DataFrame,
+    forecast_horizon: int,
+    forecast_window: str,
+    recurrent_type: str,
+) -> Any:
+    return forecast_telemetry(
+        frame,
+        horizon_hours=forecast_horizon,
+        window=forecast_window,
+        recurrent_type=recurrent_type,
     )
-except (TypeError, ValueError) as exc:
+
+
+try:
+    with st.spinner("Training forecast models..."):
+        forecast = _forecast_cached(
+            rolling,
+            horizon,
+            window_label,
+            recurrent,
+        )
+except (TypeError, ValueError, RuntimeError, MemoryError) as exc:
     st.error(f"Forecast unavailable: {exc}")
     st.stop()
 
@@ -474,13 +521,13 @@ for column, (key, title) in zip(
                     },
                 ]
             ),
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
         )
         if model.drivers:
             st.caption("Top drivers: " + "; ".join(model.drivers))
 
-st.plotly_chart(_forecast_chart(forecast), use_container_width=True)
+st.plotly_chart(_forecast_chart(forecast), width="stretch")
 
 advisory_language = "Hinglish" if language == "Hinglish" else "English"
 advisory = generate_advisory(

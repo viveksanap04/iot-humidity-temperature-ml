@@ -1,0 +1,18 @@
+{
+  "rules": {
+    ".read": "auth != null",
+    ".write": "auth != null",
+    "01_live_sensor": {
+      ".read": "auth != null",
+      ".write": "auth != null"
+    },
+    "02_history": {
+      ".read": "auth != null",
+      ".write": "auth != null"
+    },
+    "03_predictions": {
+      ".read": "auth != null",
+      ".write": "auth != null"
+    }
+  }
+}

@@ -116,6 +116,21 @@ def test_sync_without_credentials_returns_demo():
         assert result.rolling_rows > 0
 
 
+def test_sync_without_credentials_can_disable_demo():
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "rolling.csv"
+        config = offline_config(path)
+        config = Config(
+            **{
+                **config.__dict__,
+                "demo_mode": False,
+            }
+        )
+        result = sync_sources(config=config)
+        assert result.source == "offline"
+        assert result.rolling_rows == 0
+
+
 def test_firebase_timeout_is_reported_as_demo(monkeypatch):
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "rolling.csv"
