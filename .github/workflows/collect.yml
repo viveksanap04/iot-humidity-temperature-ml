@@ -1,10 +1,8 @@
-
 name: IoT Data Processing
 
 on:
   schedule:
     - cron: '*/30 * * * *'
-
   workflow_dispatch:
 
 jobs:
@@ -13,18 +11,20 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.12'
+          cache: 'pip'
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
 
       - name: Run collection
-        run: python collect.py --verify
         env:
           FIREBASE_DATABASE_URL: ${{ secrets.FIREBASE_DATABASE_URL }}
           FIREBASE_DATABASE_ID_TOKEN: ${{ secrets.FIREBASE_DATABASE_ID_TOKEN }}
@@ -35,3 +35,10 @@ jobs:
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
           ROLLING_DATA_PATH: data/rolling_telemetry.csv
           DEMO_MODE: "false"
+        run: |
+          mkdir -p data
+          if [ -z "$FIREBASE_DATABASE_URL" ]; then
+            echo "Warning: FIREBASE_DATABASE_URL is not configured in GitHub Secrets. Skipping collection."
+            exit 0
+          fi
+          python collect.py --verify
