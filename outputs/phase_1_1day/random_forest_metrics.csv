@@ -1,2 +1,0 @@
-Forecast,Model,Temperature MAE,Temperature RMSE,Humidity MAE,Humidity RMSE
-1 Hour,Random Forest,0.6888691019786685,0.7593554501317724,1.95139573820393,2.4036753773408295

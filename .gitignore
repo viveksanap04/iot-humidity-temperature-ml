@@ -1,0 +1,13 @@
+.env
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local Firebase credentials and Streamlit secrets
+service-account*.json
+.streamlit/secrets.toml
+
+# Local generated rolling telemetry; keep the versioned template available
+data/rolling_telemetry.csv
